@@ -36,6 +36,11 @@ All commands below run on quetz02 as a sudoer, from `/opt/quetz/deploy`, with
 - **Deep check:** `quetz-deepcheck.timer` HEADs `noarch/repodata.json` of `conda-forge`,
   `anaconda-main` and `esss` every 5 min and logs `FAILED <channel>` (the unit run fails) when Quetz
   fails while the upstream answers. It never restarts anything.
+- **Blind spot, Docker's firewall rules:** the checks run on the host, which reaches the container
+  without crossing `FORWARD`. If something flushes the filter table again, Quetz looks healthy here
+  while the proxy times out and proxy channels can't reach upstream. Then
+  `sudo iptables -S FORWARD | grep -c DOCKER` prints 0, and `sudo systemctl restart docker` restores
+  the rules (restarting both containers).
 - **No alerts yet:** nothing is posted anywhere (follow-up below), so check the journal and
   `/var/log/quetz/` when CI reports problems.
 
@@ -231,9 +236,15 @@ at step 4.
    same data dir corrupt it.
    **Fred takes the VM snapshot now:** with Quetz and Postgres both stopped, the DB files on disk are
    consistent.
+   Then `sudo systemctl restart docker`: it puts back Docker's firewall rules, which had been flushed
+   on quetz02 (on 2026-11-30 `FORWARD` was empty, so no container could reach or be reached from
+   outside the host). Check `sudo iptables -S FORWARD | grep -c DOCKER` is at least 1, and that
+   `sudo docker ps` shows nothing that wasn't running before.
 6. `cd /opt/quetz/deploy && sudo docker compose up -d`, then
-   `sudo docker compose ps` until both are `healthy`, and
-   `sudo docker compose exec postgres psql -U postgres -d quetz -c 'SHOW max_connections'` → 300.
+   `sudo docker compose ps` until both are `healthy`,
+   `sudo docker compose exec postgres psql -U postgres -d quetz -c 'SHOW max_connections'` → 300, and
+   `sudo docker compose exec quetz curl -sS -o /dev/null -I -w '%{http_code}\n' https://conda.anaconda.org/conda-forge/noarch/repodata.json`
+   → 200 (the container reaches conda-forge).
 7. Check from a workstation (each should print 200), then watch the next CI run or re-run a job:
    ```bash
    curl -sS -o /dev/null -w '%{http_code}\n' https://packages.esss.com/health/live
