@@ -8,7 +8,7 @@ service's checkout, kept for the rollback until it's deleted (cutover step 10). 
 | File | What it is |
 | --- | --- |
 | `docker-compose.yml` | Project `quetz-prod`: `postgres` (18.6, `max_connections=300`) and `quetz` |
-| `Dockerfile` | Ubuntu 24.04 + the conda env from `quetz-linux-64.lock` + py-spy; the source is bind-mounted |
+| `Dockerfile` | Ubuntu 24.04 + the conda env from `quetz-linux-64.lock` + py-spy; the source is bind-mounted. Built on a workstation and pulled from Harbor |
 | `quetz-linux-64.lock` | The exact env the systemd service ran (exported 2026-11-24) |
 | `.env.example` | Template for `.env`, the only untracked file: host paths, uid/gid, DB password |
 | `watchdog/` | Host timers: restart on unhealthy with evidence, deep check, stats history |
@@ -55,10 +55,11 @@ sudo docker exec -u 0 quetz-prod-quetz-1 sh -c 'for p in $(pgrep -f python); do 
 ```bash
 sudo docker compose up -d                # start or apply compose changes
 sudo docker compose restart quetz        # after a code change (git checkout/pull)
-sudo docker compose up -d --build quetz  # after a Dockerfile or lock change
-sudo docker compose build --pull quetz && sudo docker compose up -d quetz  # Ubuntu security updates
+sudo docker compose pull quetz && sudo docker compose up -d quetz  # after changing QUETZ_IMAGE (login first, below)
 sudo docker compose down                 # stop both; NEVER `down -v`
 ```
+
+Never `--build` on quetz02: a new image is built elsewhere and published (below).
 
 **Testing a branch.** The checkout is the code the container runs:
 
@@ -132,6 +133,43 @@ sudo systemctl enable --now quetz-heal.timer quetz-deepcheck.timer
 The script is copied out of the checkout on purpose: a branch without `deploy/` must not break
 recovery. Re-run the first `install` line after changing it.
 
+## Publishing the image
+
+The image is built on a workstation and pushed to Harbor (`docker.esss.com/devops/quetz-prod`).
+quetz02 only pulls it: on 2026-11-27 every build there froze in `apt-get install`, and DNS doesn't
+work on its default Docker bridge.
+
+Versions are the image's own, not Quetz's (the code comes from the checkout): bump the minor for a
+lock or Dockerfile change (1.1.0), the patch for a rebuild with only Ubuntu updates (1.0.1). Never
+push an existing version again. The commit it was built from is in the image's
+`org.opencontainers.image.revision` label.
+
+From the repo root of a clean checkout, logged in to `docker.esss.com` with push rights on
+`devops`:
+
+```bash
+version=1.0.0
+tag=docker.esss.com/devops/quetz-prod:$version
+docker build --pull --no-cache -f deploy/Dockerfile -t "$tag" \
+    --label org.opencontainers.image.version=$version \
+    --label org.opencontainers.image.revision=$(git rev-parse HEAD) .
+docker push "$tag"
+```
+
+`--pull --no-cache` also brings in Ubuntu's security updates. The uid/gid default to the store
+owner on quetz02. Then on quetz02, set `QUETZ_IMAGE` in `.env` to the new version and `pull` +
+`up -d` (Day to day); to roll back, set the previous version again.
+
+To pull on quetz02, log in with your own Harbor account and log out right after: `docker login`
+keeps the credentials in `/root/.docker/config.json`, readable by every sudoer. Restarts and `up -d`
+use the local image, so Harbor is needed only to pull a new version.
+
+```bash
+sudo docker login docker.esss.com -u <your user>
+sudo docker compose pull quetz
+sudo docker logout docker.esss.com
+```
+
 ## Updating the dependencies
 
 The image installs exactly `quetz-linux-64.lock`, so a rebuild never changes package
@@ -144,6 +182,8 @@ On a workstation with Docker, in `deploy/`:
 git diff quetz-linux-64.lock
 docker compose build quetz   # then test it before the PR
 ```
+
+After the merge, publish the image (above).
 
 Do it in its own PR and test it before deploying: a fresh solve moves many packages at once (on
 2026-11-25 it would have taken anyio 3.6 → 4.16, starlette 0.37 → 0.52, uvicorn 0.29 → 0.54,
@@ -160,7 +200,7 @@ sqlalchemy 2.0 → 2.1), and anyio runs the threadpool behind the November freez
 Outside 05:30–07:30 UTC (nightly CI at 06:08, apt upgrades at 06:00), with Fred online and a notice
 in #devops.
 
-**Dry run (2026-11-27).** Clone, `.env` and build only; the systemd Quetz keeps serving from
+**Dry run (2026-11-27).** Clone, `.env` and pull only; the systemd Quetz keeps serving from
 `/home/users/fred/quetz`, which none of this touches:
 
 ```bash
@@ -170,10 +210,12 @@ sudo -u fred git -C /opt/quetz checkout --detach origin/fb-EDEN-2931-compose   #
 cd /opt/quetz/deploy
 sudo install -m 600 -o root -g root .env.example .env
 sudoedit .env     # POSTGRES_PASSWORD: a new one, from `openssl rand -hex 24`
-sudo docker compose build
+sudo docker login docker.esss.com -u <your user>
+sudo docker compose pull
+sudo docker logout docker.esss.com
 ```
 
-Compose refuses even `build` without `POSTGRES_PASSWORD`. That new password is set on the cluster
+Compose refuses even `pull` without `POSTGRES_PASSWORD`. That new password is set on the cluster
 at step 4.
 
 1. `pg_dump` (see above) from the old stack:
@@ -189,7 +231,7 @@ at step 4.
    same data dir corrupt it.
    **Fred takes the VM snapshot now:** with Quetz and Postgres both stopped, the DB files on disk are
    consistent.
-6. `cd /opt/quetz/deploy && sudo docker compose up -d --build`, then
+6. `cd /opt/quetz/deploy && sudo docker compose up -d`, then
    `sudo docker compose ps` until both are `healthy`, and
    `sudo docker compose exec postgres psql -U postgres -d quetz -c 'SHOW max_connections'` → 300.
 7. Check from a workstation (each should print 200), then watch the next CI run or re-run a job:
