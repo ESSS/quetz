@@ -28,22 +28,35 @@ All commands below run on quetz02 as a sudoer, from `/opt/quetz/deploy`, with
   `docker restart -t 10`, and logs what it did to the journal.
 - **Back-off:** after 3 incidents within an hour it stops restarting and logs `backing off` on every
   run instead; a person has to look.
+- **Postgres restarts:** Quetz reconnects by itself; only the first request after it fails (500, a
+  stale pooled connection), so there's no need to restart `quetz` (seen in the 2026-12-01 rehearsal).
 - **Crashes and OOM:** `restart: unless-stopped` brings the container back. `mem_limit: 5g` keeps a
   runaway Quetz inside its own cgroup (on 2026-11-22 it reached 5.56 GB and the kernel OOM killer
   hit the host).
 - **History:** every heal run (once a minute) appends CPU, memory and PIDs (≈ threads) of both
-  containers to `/var/log/quetz/stats.csv`.
+  containers to `/var/log/quetz/stats.csv`. Its network column is always `0B / 0B`: Docker can't
+  count a host-network container's traffic.
 - **Deep check:** `quetz-deepcheck.timer` HEADs `noarch/repodata.json` of `conda-forge`,
   `anaconda-main` and `esss` every 5 min and logs `FAILED <channel>` (the unit run fails) when Quetz
   fails while the upstream answers. It never restarts anything.
 - **No alerts yet:** nothing is posted anywhere (follow-up below), so check the journal and
   `/var/log/quetz/` when CI reports problems.
+- **Logs:** Quetz's output (uvicorn's access log, application messages, tracebacks) is the container
+  log, `docker compose logs quetz`, which survives restarts and rotates at 10 × 50 MB. **Recreating
+  the container discards it** (`up -d` after a compose or image change, or `down`), so save it first
+  when it matters. `config.toml` `[logging]` still also writes `quetz.log` in the deployment dir
+  (never rotated).
 
 ```bash
 sudo docker compose ps                                  # STATUS shows (healthy)/(unhealthy)
 sudo docker inspect -f '{{json .State.Health}}' quetz-prod-quetz-1 | python3 -m json.tool
 sudo docker compose logs --tail 200 -f quetz
+sudo docker compose logs --timestamps --since 2026-12-01T11:00:00 --until 2026-12-01T11:30:00 quetz   # UTC
+(umask 077; sudo docker compose logs --timestamps quetz > ~/quetz-container-$(date +%F).log)   # before up -d/down
 ls -lt /var/log/quetz/incidents/ | head
+# crashed (no incident dir, Docker restarted it)? restart count, OOM, exit code:
+sudo docker inspect -f 'restarts={{.RestartCount}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} started={{.State.StartedAt}}' quetz-prod-quetz-1
+sudo journalctl -k --since today | grep -i oom
 sudo journalctl -u 'quetz-watchdog@*' --since -1h | grep -v 'Deactivated\|Finished\|Starting' | tail -50
 tail -20 /var/log/quetz/deepcheck.csv /var/log/quetz/stats.csv
 # stack dump of the server and the job supervisor, without restarting anything:
@@ -206,7 +219,7 @@ second project on other ports, with a restored dump and a copy of `config.toml`.
 ```bash
 R=/var/tmp/quetz-rehearsal
 sudo install -d -m 700 -o fred -g "$(id -g fred)" $R $R/deployment $R/deployment/channels
-sudo install -d -m 700 $R/pgdata
+sudo install -d -m 700 -o 70 -g 70 $R/pgdata     # the image runs Postgres as uid 70
 sudo install -m 600 -o fred -g "$(id -g fred)" /home/users/fred/quetz_server/config.toml $R/deployment/
 sudo sh -c "umask 077; grep -v '^#' /opt/quetz/deploy/.env | grep -vE '^(POSTGRES_PASSWORD|PG_DATA_DIR|QUETZ_DEPLOYMENT_DIR)=' > $R/env
   printf 'POSTGRES_PASSWORD=%s\nPG_DATA_DIR=%s\nQUETZ_DEPLOYMENT_DIR=%s\nQUETZ_HOST=127.0.0.1\nQUETZ_PORT=8001\nPG_PORT=5433\n' \
@@ -228,6 +241,9 @@ rc down && sudo rm -rf $R
   `/var/log/quetz/`.
 
 ## Cutover from systemd (2026-12-01, 08:00–09:00 BRT)
+
+**Done on 2026-12-01:** Quetz was down 08:20–08:26 BRT, every check green, no rollback. The steps
+stay here as the record and for the rollback.
 
 Outside 05:30–07:30 UTC (nightly CI at 06:08, apt upgrades at 06:00), with Fred online and a notice
 in #devops. Nothing below relies on the VM snapshot, Bitdefender or Docker's firewall rules: the
