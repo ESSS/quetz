@@ -36,8 +36,9 @@ All commands below run on quetz02 as a sudoer, from `/opt/quetz/deploy`, with
 - **History:** every heal run (once a minute) appends CPU, memory and PIDs (≈ threads) of both
   containers to `/var/log/quetz/stats.csv`. Its network column is always `0B / 0B`: Docker can't
   count a host-network container's traffic.
-- **Deep check:** `quetz-deepcheck.timer` HEADs `noarch/repodata.json` of `conda-forge`,
-  `anaconda-main` and `esss` every 5 min and logs `FAILED <channel>` (the unit run fails) when Quetz
+- **Deep check:** `quetz-deepcheck.timer` HEADs a small `noarch` file of `conda-forge` (the shard
+  index pixi uses; its `repodata.json` is ~200 MB, and a HEAD after the cache expires downloads it
+  all), `anaconda-main` and `esss` every 5 min and logs `FAILED <channel>` (the unit run fails) when Quetz
   fails while the upstream answers. It never restarts anything.
 - **No alerts yet:** nothing is posted anywhere (follow-up below), so check the journal and
   `/var/log/quetz/` when CI reports problems.

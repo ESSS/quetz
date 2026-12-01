@@ -21,15 +21,19 @@ INCIDENTS="$LOG_DIR/incidents"
 QUETZ_URL=${QUETZ_URL:-http://127.0.0.1:8000}
 # QUETZ_DEEPCHECK_API_KEY: read-only API key, from /etc/quetz/deepcheck.env.
 
-# channel|upstream URL of the same file ("-" for a local channel)
+# channel|file|upstream channel URL ("-" for a local channel). Small files only: a HEAD after the
+# proxy cache expires makes Quetz download the whole file, and conda-forge's noarch/repodata.json is
+# ~200 MB (a 35 s refresh every 10 min); its shard index, which pixi fetches, is ~1 MB.
 DEEPCHECKS=(
-    "conda-forge|https://conda.anaconda.org/conda-forge/noarch/repodata.json"
-    "anaconda-main|https://repo.anaconda.com/pkgs/main/noarch/repodata.json"
-    "esss|-"
+    "conda-forge|noarch/repodata_shards.msgpack.zst|https://conda.anaconda.org/conda-forge"
+    "anaconda-main|noarch/repodata.json|https://repo.anaconda.com/pkgs/main"
+    "esss|noarch/repodata.json|-"
 )
 
 container_health() {
-    docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null || echo missing
+    # A stopped container reports health "unhealthy"; only a running one's health counts, so a
+    # Quetz stopped on purpose isn't started again.
+    docker inspect -f '{{if and .State.Running .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$1" 2>/dev/null || echo missing
 }
 
 record_stats() {
@@ -113,16 +117,15 @@ deepcheck() {
     # database and, for proxy channels, the upstream. Proxy repodata is cached for the
     # channel's TTL, so most runs are cache hits.
     mkdir -p "$LOG_DIR"
-    local check channel upstream status upstream_status detail failed=0
+    local check channel file upstream status upstream_status detail failed=0
     for check in "${DEEPCHECKS[@]}"; do
-        channel=${check%%|*}
-        upstream=${check#*|}
-        status=$(head_status "$QUETZ_URL/get/$channel/noarch/repodata.json")
+        IFS='|' read -r channel file upstream <<< "$check"
+        status=$(head_status "$QUETZ_URL/get/$channel/$file")
         echo "$(date -u +%FT%TZ),$channel,$status" >> "$LOG_DIR/deepcheck.csv"
         [[ "$status" == 200 ]] && continue
 
         if [[ "$upstream" != - ]]; then
-            upstream_status=$(head_status "$upstream")
+            upstream_status=$(head_status "$upstream/$file")
             if [[ "$upstream_status" != 200 ]]; then
                 echo "$channel: Quetz $status, upstream $upstream_status too (upstream problem)"
                 continue
@@ -132,7 +135,7 @@ deepcheck() {
             detail="local channel"
         fi
 
-        echo "FAILED $channel: /get/$channel/noarch/repodata.json returns ${status:-no answer} ($detail)"
+        echo "FAILED $channel: /get/$channel/$file returns ${status:-no answer} ($detail)"
         failed=1
     done
     # A failed run shows up in `systemctl --failed` and the journal.
