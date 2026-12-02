@@ -56,10 +56,12 @@ services:
     command: ["quetz", "start", "/quetz-deployment", "--host", "${QUETZ_HOST:-0.0.0.0}",
               "--port", "${QUETZ_PORT:-8000}", "--proxy-headers", "--no-reload", "--log-level", "info"]
     environment:
+      # '*' on quetz02: the proxy connects from several addresses, uvicorn 0.29 takes no CIDR, and an
+      # untrusted proxy makes every request look like http, which redirect_http_to_https loops on.
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:?set in deploy/.env}
       # Quetz reads the deployment's own config.toml; only the DB URL comes from here.
       # An env section replaces the file's [sqlalchemy] section whole, so the pool size (90, as
-      # in the file) is repeated here.
+      # in the file) is repeated here. The password goes in unescaped: URL-safe characters only, no `$`.
       QUETZ_SQLALCHEMY_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${PG_PORT:-5432}/quetz
       QUETZ_SQLALCHEMY_POSTGRES_POOL_SIZE: "90"
     volumes:

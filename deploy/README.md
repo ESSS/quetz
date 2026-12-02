@@ -13,7 +13,7 @@ production, and the record of the move from systemd.
 | `docker-compose.yml` | Project `quetz-prod`: `postgres` (18.6, `max_connections=300`) and `quetz`, both on the host network |
 | `Dockerfile` | Ubuntu 24.04 + the conda env from `quetz-linux-64.lock` + py-spy; the source is bind-mounted. Built on a workstation and pulled from Harbor |
 | `quetz-linux-64.lock` | The exact env the systemd service ran (exported 2026-11-24) |
-| `.env.example` | Template for `.env`, the only untracked file: host paths, uid/gid, DB password |
+| `.env` | Not in git, root-owned, mode 600, the only untracked file. Sets the `${...}` variables of `docker-compose.yml`: `POSTGRES_PASSWORD`, `PG_DATA_DIR`, `QUETZ_DEPLOYMENT_DIR`, `QUETZ_UID`/`QUETZ_GID` (owner of the package store), `FORWARDED_ALLOW_IPS` and `QUETZ_IMAGE` |
 | `watchdog/` | Host timers: restart on unhealthy with evidence, deep check, stats history |
 | `update-lock.sh` | Re-solves `environment.yml` into a new `quetz-linux-64.lock` |
 
@@ -103,7 +103,7 @@ sudo install -d -o fred -g "$(id -g fred)" -m 755 /opt/quetz
 sudo -u fred git clone "$(sudo -u fred git -C /home/users/fred/quetz remote get-url origin)" /opt/quetz
 sudo -u fred git -C /opt/quetz checkout --detach origin/fb-EDEN-2931-compose   # skip once merged
 cd /opt/quetz/deploy
-sudo install -m 600 -o root -g root .env.example .env
+sudo install -m 600 -o root -g root /dev/null .env && sudoedit .env   # the variables in the files table; POSTGRES_PASSWORD=CHANGE_ME for now
 sudo docker login docker.esss.com -u <your user>
 sudo docker compose pull
 sudo docker logout docker.esss.com
