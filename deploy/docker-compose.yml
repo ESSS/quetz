@@ -1,4 +1,4 @@
-# Production Quetz + Postgres (packages.esss.com on quetz02). Runbook: deploy/README.md.
+# Production Quetz + Postgres (packages.esss.com on quetz02). Operating it: deploy/MAINTENANCE.md.
 # The repo-root docker-compose.yml is the upstream dev stack; don't use it for production.
 
 name: quetz-prod

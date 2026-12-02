@@ -1,9 +1,12 @@
 # Production deployment (packages.esss.com)
 
 Quetz and its Postgres run on **quetz02** (`10.0.0.189`) with Docker Compose, from the clone
-`/opt/quetz` (owned by fred), used only by this stack. `/home/users/fred/quetz` is the old systemd
-service's checkout, kept for the rollback until it's deleted (cutover step 10). The repo-root
-`docker-compose.yml` is upstream's dev stack; don't use it.
+`/opt/quetz` (owned by fred), used only by this stack. The repo-root `docker-compose.yml` is
+upstream's dev stack; don't use it.
+
+**Operating it** (start, stop, update, incidents, weekly checks, open items) is in
+[MAINTENANCE.md](MAINTENANCE.md). This file covers building the image, rehearsing a change next to
+production, and the record of the move from systemd.
 
 | File | What it is |
 | --- | --- |
@@ -13,147 +16,6 @@ service's checkout, kept for the rollback until it's deleted (cutover step 10). 
 | `.env.example` | Template for `.env`, the only untracked file: host paths, uid/gid, DB password |
 | `watchdog/` | Host timers: restart on unhealthy with evidence, deep check, stats history |
 | `update-lock.sh` | Re-solves `environment.yml` into a new `quetz-linux-64.lock` |
-
-All commands below run on quetz02 as a sudoer, from `/opt/quetz/deploy`, with
-`sudo` in front of `docker`.
-
-## Health, restart and evidence
-
-- **Liveness:** Docker curls `/health/live` every 30 s. It's a sync endpoint, so it fails when the
-  AnyIO threadpool is exhausted, which is how Quetz froze in Nov 2026. After 3 failures (~2 min)
-  the container is `unhealthy`.
-- **Docker never restarts an `unhealthy` container** by itself. `quetz-heal.timer` does it every
-  minute: when `quetz-prod-quetz-1` is unhealthy it saves `py-spy dump`s of every Python process, the
-  last 2000 log lines and the recent stats to `/var/log/quetz/incidents/<UTC time>/`, runs
-  `docker restart -t 10`, and logs what it did to the journal.
-- **Back-off:** after 3 incidents within an hour it stops restarting and logs `backing off` on every
-  run instead; a person has to look.
-- **Postgres restarts:** Quetz reconnects by itself; only the first request after it fails (500, a
-  stale pooled connection), so there's no need to restart `quetz` (seen in the 2026-12-01 rehearsal).
-- **Crashes and OOM:** `restart: unless-stopped` brings the container back. `mem_limit: 5g` keeps a
-  runaway Quetz inside its own cgroup (on 2026-11-22 it reached 5.56 GB and the kernel OOM killer
-  hit the host).
-- **History:** every heal run (once a minute) appends CPU, memory and PIDs (≈ threads) of both
-  containers to `/var/log/quetz/stats.csv`. Its network column is always `0B / 0B`: Docker can't
-  count a host-network container's traffic.
-- **Deep check:** `quetz-deepcheck.timer` HEADs a small `noarch` file of `conda-forge` (the shard
-  index pixi uses; its `repodata.json` is ~200 MB, and a HEAD after the cache expires downloads it
-  all), `anaconda-main` and `esss` every 5 min and logs `FAILED <channel>` (the unit run fails) when Quetz
-  fails while the upstream answers. It never restarts anything.
-- **No alerts yet:** nothing is posted anywhere (follow-up below), so check the journal and
-  `/var/log/quetz/` when CI reports problems.
-- **Logs:** Quetz's output (uvicorn's access log, application messages, tracebacks) is the container
-  log, `docker compose logs quetz`, which survives restarts and rotates at 10 × 50 MB. **Recreating
-  the container discards it** (`up -d` after a compose or image change, or `down`), so save it first
-  when it matters. `config.toml` `[logging]` still also writes `quetz.log` in the deployment dir
-  (never rotated).
-
-```bash
-sudo docker compose ps                                  # STATUS shows (healthy)/(unhealthy)
-sudo docker inspect -f '{{json .State.Health}}' quetz-prod-quetz-1 | python3 -m json.tool
-sudo docker compose logs --tail 200 -f quetz
-sudo docker compose logs --timestamps --since 2026-12-01T11:00:00 --until 2026-12-01T11:30:00 quetz   # UTC
-(umask 077; sudo docker compose logs --timestamps quetz > ~/quetz-container-$(date +%F).log)   # before up -d/down
-ls -lt /var/log/quetz/incidents/ | head
-# crashed (no incident dir, Docker restarted it)? restart count, OOM, exit code:
-sudo docker inspect -f 'restarts={{.RestartCount}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} started={{.State.StartedAt}}' quetz-prod-quetz-1
-sudo journalctl -k --since today | grep -i oom
-sudo journalctl -u 'quetz-watchdog@*' --since -1h | grep -v 'Deactivated\|Finished\|Starting' | tail -50
-tail -20 /var/log/quetz/deepcheck.csv /var/log/quetz/stats.csv
-# stack dump of the server and the job supervisor, without restarting anything:
-sudo docker exec -u 0 quetz-prod-quetz-1 sh -c 'for p in $(pgrep -f python); do py-spy dump --pid $p; done'
-```
-
-## Day to day
-
-```bash
-sudo docker compose up -d --no-build     # start or apply compose changes
-sudo docker compose restart quetz        # after a code change (git checkout/pull)
-sudo docker compose pull quetz && sudo docker compose up -d --no-build quetz  # after changing QUETZ_IMAGE (login first, below)
-sudo docker compose down                 # stop both; NEVER `down -v`
-```
-
-Never build on quetz02 (builds there froze): a new image is built elsewhere and published (below).
-`--no-build` makes a missing image an error instead of a build.
-
-**Testing a branch.** The checkout is the code the container runs:
-
-```bash
-sudo -u fred git -C /opt/quetz fetch origin
-sudo -u fred git -C /opt/quetz checkout --detach origin/<branch>
-sudo docker compose restart quetz
-# back:
-sudo -u fred git -C /opt/quetz checkout main && sudo -u fred git -C /opt/quetz pull
-sudo docker compose restart quetz
-```
-
-Only check out branches that contain `deploy/` (created from `main` after it was merged).
-Otherwise the compose files disappear from disk: the containers keep running and the watchdog keeps
-working, but `docker compose` commands fail until you switch back. `.env` is untracked and
-survives every checkout.
-
-**Database:**
-
-```bash
-sudo docker compose exec postgres psql -U postgres -d quetz
-(umask 077; sudo docker compose exec -T postgres pg_dump -U postgres -d quetz -Fc > ~/quetz-db-$(date +%F).dump)
-# restore into an empty `quetz` DB (with quetz stopped):
-sudo docker compose exec -T postgres pg_restore -U postgres -d quetz --no-owner < quetz-db-<date>.dump
-```
-
-Postgres listens on `127.0.0.1:5432` only. Its data dir's `pg_hba.conf` (the image default) trusts
-connections from the host's loopback, so no password is asked from quetz02 itself.
-
-## Configuration
-
-- **Network:** both containers use the host's network stack, as the systemd service did: Quetz
-  listens on `0.0.0.0:8000`, Postgres on `127.0.0.1:5432`, and nothing depends on Docker's bridge,
-  NAT or firewall rules. On 2026-11-30 quetz02's filter table had been flushed from under Docker,
-  which cut every bridged container off from the network (and their DNS never worked).
-- Quetz reads the deployment's own `config.toml` (`/home/users/fred/quetz_server/config.toml`,
-  the same file the systemd service used), so GitHub, session, `[users]` and logging settings stay
-  where they were.
-- Only the database comes from the compose file: `QUETZ_SQLALCHEMY_DATABASE_URL` points at
-  `127.0.0.1:5432`. **Quetz replaces a whole config section with the env one**, so the file's
-  `[sqlalchemy]` settings are ignored and the pool size (90) is repeated in the compose file.
-- `.env` (`chmod 600`, owned by root) holds the host paths, the store owner's uid/gid,
-  `FORWARDED_ALLOW_IPS` (`*` as under systemd: the TLS proxy connects from several addresses) and
-  `POSTGRES_PASSWORD`. That's used both for the DB URL and by `initdb` on an empty data dir, so it
-  must be the existing cluster's password. To change it:
-  `sudo docker compose exec postgres psql -U postgres -c '\password postgres'` (prompts), then
-  update `.env` and `sudo docker compose up -d quetz`.
-- `[users]` roles are applied only by `quetz add-user-roles` (or `quetz create`), not at start,
-  and only to users without a role yet. To apply the lists:
-  `sudo docker compose exec quetz quetz add-user-roles /quetz-deployment`. To change an existing
-  user's role, update `users.role` in the database (`owner`, `maintainer` or `member`).
-- fred's crontab still deletes the cached `.zst` repodata under `channels/` every night; the
-  container writes there as fred's uid, so it keeps working unchanged.
-- Logs follow `config.toml` `[logging]` as before (level and `quetz.log` in the deployment dir),
-  and also go to `docker logs` (json-file, 10 × 50 MB).
-
-**Recommendation for the proxy in front** (10.0.1.253/.254): fail fast instead of holding CI clients
-for 10 min per request, e.g. `proxy_connect_timeout 10s; proxy_read_timeout 120s;` (nginx names).
-
-## Installing the host timers
-
-`watchdog/quetz-watchdog.sh` has two modes, `heal` and `deepcheck`, run by the template service
-`quetz-watchdog@.service` from two timers (`quetz-heal.timer` every minute, `quetz-deepcheck.timer`
-every 5 min), so a slow deep check never delays a restart.
-
-```bash
-sudo install -m 755 watchdog/quetz-watchdog.sh /usr/local/sbin/quetz-watchdog
-sudo install -m 644 watchdog/quetz-watchdog@.service watchdog/quetz-{heal,deepcheck}.timer \
-    /etc/systemd/system/
-sudo install -m 644 watchdog/quetz-watchdog.logrotate /etc/logrotate.d/quetz-watchdog
-# read-only API key for the deep check; sudoedit keeps it out of shell history
-sudo install -d -m 700 /etc/quetz && sudo install -m 600 /dev/null /etc/quetz/deepcheck.env
-sudoedit /etc/quetz/deepcheck.env      # one line: QUETZ_DEEPCHECK_API_KEY=<key>
-sudo systemctl daemon-reload
-sudo systemctl enable --now quetz-heal.timer quetz-deepcheck.timer
-```
-
-The script is copied out of the checkout on purpose: a branch without `deploy/` must not break
-recovery. Re-run the first `install` line after changing it.
 
 ## Publishing the image
 
@@ -179,18 +41,7 @@ docker push "$tag"
 ```
 
 `--pull --no-cache` also brings in Ubuntu's security updates. The uid/gid default to the store
-owner on quetz02. Then on quetz02, set `QUETZ_IMAGE` in `.env` to the new version and `pull` +
-`up -d` (Day to day); to roll back, set the previous version again.
-
-To pull on quetz02, log in with your own Harbor account and log out right after: `docker login`
-keeps the credentials in `/root/.docker/config.json`, readable by every sudoer. Restarts and `up -d`
-use the local image, so Harbor is needed only to pull a new version.
-
-```bash
-sudo docker login docker.esss.com -u <your user>
-sudo docker compose pull quetz
-sudo docker logout docker.esss.com
-```
+owner on quetz02. Deploying it on quetz02: MAINTENANCE.md, "Update the image".
 
 ## Updating the dependencies
 
@@ -235,12 +86,6 @@ curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8001/health/live
 rc down && sudo rm -rf $R
 ```
 
-## Follow-ups
-
-- **Alerts:** post the watchdog's restarts and back-offs and the deep check's failures to
-  #devops > Quetz (e.g. a Zulip bot called from both scripts). Until then, look at the journal and
-  `/var/log/quetz/`.
-
 ## Cutover from systemd (2026-12-01, 08:00–09:00 BRT)
 
 **Done on 2026-12-01:** Quetz was down 08:20–08:26 BRT, every check green, no rollback. The steps
@@ -284,7 +129,8 @@ EOF
 sudo sh -c 'set -a; . /opt/quetz/deploy/.env; PGPASSWORD=$POSTGRES_PASSWORD docker run --rm --network host -e PGPASSWORD postgres:18-alpine psql -h 127.0.0.1 -U postgres -d quetz -Atc "select current_user"'
 ```
 
-Then the host timers (installed, **not** enabled) and a rehearsal (above) with a recent dump.
+Then the host timers (MAINTENANCE.md, "Install or change the watchdog", without the `enable` line)
+and a rehearsal (above) with a recent dump.
 During the rehearsal, check that the systemd service's env reaches a host-network Postgres the way
 rollback R1 needs (its `database_url` says `localhost:5432`; the rehearsal's is on 5433):
 
