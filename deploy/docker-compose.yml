@@ -1,0 +1,96 @@
+# Production Quetz + Postgres (packages.esss.com on quetz02). Operating it: deploy/MAINTENANCE.md.
+# The repo-root docker-compose.yml is the upstream dev stack; don't use it for production.
+
+name: quetz-prod
+
+# Both services use the host's network stack, like the systemd service did: no Docker bridge, NAT
+# or firewall rules in the path. On quetz02 those rules were flushed from under Docker
+# (2026-11-30), which cut every bridged container off from the network.
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 50m
+    max-file: "5"
+
+services:
+  postgres:
+    # The exact image (18.6, Alpine 3.24.3) the old stack ran on this data dir since 2026-10-29,
+    # local on quetz02, so the cutover and rollback never change the Postgres binary.
+    image: postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+    network_mode: host
+    # Only Quetz connects, so listen on loopback only (the old stack published 5432 everywhere).
+    command: ["postgres", "-c", "max_connections=300", "-c", "listen_addresses=127.0.0.1",
+              "-c", "port=${PG_PORT:-5432}"]
+    environment:
+      # Applied only by initdb on an empty data dir; an existing cluster keeps its password.
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in deploy/.env}
+      POSTGRES_DB: quetz
+    volumes:
+      # Never point a second Postgres container at this directory while this one runs.
+      - ${PG_DATA_DIR:?set in deploy/.env}:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p ${PG_PORT:-5432} -U postgres -d quetz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    # Room for a clean shutdown (the image stops with SIGINT, a fast shutdown) instead of a SIGKILL
+    # after Docker's default 10 s.
+    stop_grace_period: 120s
+    restart: unless-stopped
+    logging: *logging
+
+  quetz:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        QUETZ_UID: ${QUETZ_UID:-1776201211}
+        QUETZ_GID: ${QUETZ_GID:-1776200513}
+    # On quetz02, the image published to Harbor (README "Publishing the image"); never built there.
+    image: ${QUETZ_IMAGE:-quetz-prod:latest}
+    init: true
+    network_mode: host
+    command: ["quetz", "start", "/quetz-deployment", "--host", "${QUETZ_HOST:-0.0.0.0}",
+              "--port", "${QUETZ_PORT:-8000}", "--proxy-headers", "--no-reload", "--log-level", "info"]
+    environment:
+      # '*' on quetz02: the proxy connects from several addresses, uvicorn 0.29 takes no CIDR, and an
+      # untrusted proxy makes every request look like http, which redirect_http_to_https loops on.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:?set in deploy/.env}
+      # Quetz reads the deployment's own config.toml; only the DB URL comes from here.
+      # An env section replaces the file's [sqlalchemy] section whole, so the pool size (90, as
+      # in the file) is repeated here. The password goes in unescaped: URL-safe characters only, no `$`.
+      QUETZ_SQLALCHEMY_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD}@127.0.0.1:${PG_PORT:-5432}/quetz
+      QUETZ_SQLALCHEMY_POSTGRES_POOL_SIZE: "90"
+    volumes:
+      - ${QUETZ_DEPLOYMENT_DIR:?set in deploy/.env}:/quetz-deployment
+      - ${QUETZ_SRC:-..}:/opt/quetz:ro
+    # /health/live is a sync endpoint, so it fails when the AnyIO threadpool is exhausted.
+    # Docker only marks the container unhealthy; deploy/watchdog does the restart.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-m", "10", "-o", "/dev/null", "http://127.0.0.1:${QUETZ_PORT:-8000}/health/live"]
+      interval: 30s
+      timeout: 12s
+      retries: 3
+      start_period: 60s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    # A runaway Quetz is OOM-killed inside its own cgroup instead of the host's.
+    mem_limit: 5g
+    memswap_limit: 5g
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    cap_add:
+      - SYS_PTRACE  # py-spy dumps from the watchdog
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging:
+      <<: *logging
+      options:
+        max-size: 50m
+        max-file: "10"
